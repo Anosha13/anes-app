@@ -1,0 +1,650 @@
+/* ===== أنيس — سكربت جوجل (نسخة ٥٫٦) =====
+   ٥٫٦: إخفاء أسماء الصدارة (حرف أول + نجوم). ٥٫٥: khatma_status يقبل token ويرجع mine/owner. ٥٫٤: leave_khatma.
+*/
+
+
+var SHEET_RATINGS_ID = PropertiesService.getScriptProperties().getProperty("SHEET_RATINGS_ID") || "1B8TNLHoTowk-zGL8LlMUiwwPUiTnXI9AARgSENVbR8o";
+var SHEET_REGISTER_ID = PropertiesService.getScriptProperties().getProperty("SHEET_REGISTER_ID") || "1iJSkRMXfrM9jQsD9GCCCNytVh24nRTlEyyort9r_DF8";
+
+var GET_TYPES = { khatma_status: 1, join_khatma: 1, public_khatma: 1, weekly_points: 1, version: 1, app_config: 1 };
+var SCRIPT_VERSION = "٥٫٦";
+/* الصدارة: الاسم يظهر حرفه الأول + نجوم */
+function lbMask_(n) {
+  var c = Array.from(String(n || "").trim());
+  return c.length ? c[0] + "****" : "****";
+}
+
+function initAll_() {
+  try { ensureHeader(openSheet(SHEET_REGISTER_ID), REGISTER_HEADERS); } catch (e) {}
+  try {
+    khatmaSheet("الختمات", KHATMA_HEADERS);
+    khatmaSheet("الأجزاء", PART_HEADERS);
+    pointsSheet();
+  } catch (e) {}
+}
+
+function normPhone(p) {
+  var d = String(p || "").replace(/[^0-9]/g, "");
+  if (d.length === 12 && d.slice(0, 2) === "20") d = d.slice(2); /* كود مصر */
+  return d.replace(/^0+/, "");
+}
+function validPhone(p) { var d = normPhone(p); return d.length >= 8 && d.length <= 15; }
+function phoneText(p) { var d = String(p || "").replace(/[^0-9]/g, ""); return d ? "'" + d : ""; }
+function newToken() { return Utilities.getUuid().replace(/-/g, "").slice(0, 32); }
+function newId(prefix) { return prefix + "_" + Utilities.getUuid().replace(/-/g, "").slice(0, 12); }
+function newCode() {
+  var chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  var code = "";
+  for (var i = 0; i < 6; i++) { code += chars.charAt(Math.floor(Math.random() * chars.length)); }
+  return code;
+}
+
+function safeText(s) {
+  s = String(s == null ? "" : s);
+  if (/^[=+\-@\t\r]/.test(s)) return "'" + s;
+  return s;
+}
+
+function openSheet(id) { return SpreadsheetApp.openById(id).getSheets()[0]; }
+
+function ensureHeader(sheet, headers) {
+  var row = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+  var need = false;
+  for (var i = 0; i < headers.length; i++) {
+    if (String(row[i] || "").trim() !== headers[i]) { need = true; break; }
+  }
+  if (need) { sheet.getRange(1, 1, 1, headers.length).setValues([headers]); }
+}
+
+function khatmaBook() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty("KHATMA_BOOK_ID");
+  var ss = null;
+  if (id) { try { ss = SpreadsheetApp.openById(id); } catch (e) { id = null; } }
+  if (!id) {
+    ss = SpreadsheetApp.create("الختمات الجماعية");
+    props.setProperty("KHATMA_BOOK_ID", ss.getId());
+  }
+  return ss;
+}
+
+function khatmaSheet(name, headers) {
+  var ss = khatmaBook();
+  var sh = ss.getSheetByName(name);
+  if (!sh) { sh = ss.insertSheet(name); ensureHeader(sh, headers); }
+  return sh;
+}
+
+var KHATMA_HEADERS = ["المعرف", "الكود", "الاسم", "رمز المنشئ", "الحالة", "التاريخ"];
+var PART_HEADERS = ["معرف الختمة", "رقم الجزء", "الاسم", "الرقم", "الحالة", "التاريخ"];
+var REGISTER_HEADERS = ["الاسم", "الرقم", "التاريخ", "الرمز", "الرمز السري", "النوع", "المدينة", "الموقع التقريبي"];
+
+function coarseLoc(loc) {
+  if (!loc || typeof loc !== "object") return "";
+  var la = Number(loc.lat), ln = Number(loc.lng);
+  if (!isFinite(la) || !isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) return "";
+  return (Math.round(la * 100) / 100) + "," + (Math.round(ln * 100) / 100);
+}
+var POINTS_HEADERS = ["الرمز", "الاسم", "النوع", "الأسبوع", "النقاط", "التاريخ"];
+
+function pinHash(raw) {
+  var b = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, "anis-pin|" + raw);
+  var h = "";
+  for (var i = 0; i < b.length; i++) { var v = (b[i] + 256) % 256; h += (v < 16 ? "0" : "") + v.toString(16); }
+  return h;
+}
+
+function normGender(g) {
+  g = String(g || "").trim().toLowerCase();
+  if (g === "f" || g === "أنثى" || g === "female" || g === "بنت") return "f";
+  if (g === "m" || g === "ذكر" || g === "male" || g === "ولد") return "m";
+  return "";
+}
+
+/* بريد تنبيه بالتسجيلات الجديدة لمالكة السكربت.
+   حد أقصى ٢٠ رسالة يومياً (حصة MailApp)؛ ما يزيد عن ذلك يُعدّ ويُذكر في أول رسالة اليوم التالي.
+   لا يتضمن الرقم السري ولا رقم الهاتف. */
+var REG_MAIL_DAILY_CAP = 20;
+function notifyNewRegistration_(name, city, total) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var day = Utilities.formatDate(new Date(), "Africa/Cairo", "yyyy-MM-dd");
+    var key = "regmail_" + day;
+    var sent = Number(props.getProperty(key) || "0");
+    var skipped = Number(props.getProperty(key + "_skipped") || "0");
+    if (sent >= REG_MAIL_DAILY_CAP) {
+      props.setProperty(key + "_skipped", String(skipped + 1));
+      return;
+    }
+    var to = Session.getEffectiveUser().getEmail();
+    if (!to) return;
+    var when = Utilities.formatDate(new Date(), "Africa/Cairo", "yyyy-MM-dd hh:mm a");
+    var body = "تسجيل جديد في تطبيق أنيس:\n"
+      + "الاسم: " + name + "\n"
+      + "المدينة: " + (city || "غير محددة") + "\n"
+      + "الوقت: " + when + "\n"
+      + "إجمالي المسجلين الآن: " + total;
+    if (skipped > 0) body += "\n(تسجيلات أخرى اليوم لم تُرسل عنها رسائل بسبب الحد اليومي: " + skipped + ")";
+    if (sent + 1 === REG_MAIL_DAILY_CAP) body += "\n(هذه آخر رسالة اليوم — الحد اليومي " + REG_MAIL_DAILY_CAP + " رسالة)";
+    MailApp.sendEmail(to, "أنيس: تسجيل جديد — " + name, body);
+    props.setProperty(key, String(sent + 1));
+  } catch (e) { /* التنبيه لا يوقف التسجيل */ }
+}
+
+function currentWeek() {
+  var d = new Date();
+  return Utilities.formatDate(d, "Africa/Cairo", "YYYY") + "-W" + Utilities.formatDate(d, "Africa/Cairo", "w");
+}
+function validWeek(w) { return /^\d{4}-W\d{1,2}$/.test(String(w || "")); }
+
+function pointsSheet() { return khatmaSheet("النقاط", POINTS_HEADERS); }
+
+function findUserByNumber(number) {
+  var sheet = openSheet(SHEET_REGISTER_ID);
+  var data = sheet.getDataRange().getValues();
+  var n = normPhone(number);
+  if (!n) return null;
+  for (var i = 1; i < data.length; i++) {
+    if (normPhone(data[i][1]) === n) {
+      return { row: i + 1, name: String(data[i][0] || "").trim(), phone: String(data[i][1] || "").trim(), token: String(data[i][3] || "").trim(), pin: String(data[i][4] || "").trim(), gender: String(data[i][5] || "").trim() };
+    }
+  }
+  return null;
+}
+
+function findUserByToken(token) {
+  token = String(token || "").trim();
+  if (!token) return null;
+  var sheet = openSheet(SHEET_REGISTER_ID);
+  var data = sheet.getDataRange().getValues();
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][3] || "").trim() === token) {
+      return { row: i + 1, name: String(data[i][0] || "").trim(), phone: String(data[i][1] || "").trim(), token: token, pin: String(data[i][4] || "").trim(), gender: String(data[i][5] || "").trim() };
+    }
+  }
+  return null;
+}
+
+function getKhatmaByCode(code) {
+  code = String(code || "").trim().toUpperCase();
+  if (!code) return null;
+  var ks = khatmaSheet("الختمات", KHATMA_HEADERS);
+  var data = ks.getDataRange().getValues();
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][1] || "").trim().toUpperCase() === code) {
+      return { row: i + 1, id: String(data[i][0]), code: String(data[i][1]), name: String(data[i][2]), ownerToken: String(data[i][3] || ""), status: String(data[i][4] || "") };
+    }
+  }
+  return null;
+}
+
+function getPartsFrom(ps, khatmaId) {
+  var data = ps.getDataRange().getValues();
+  var parts = [];
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === khatmaId) {
+      parts.push({ row: i + 1, part: Number(data[i][1]), name: String(data[i][2] || ""), phone: String(data[i][3] || ""), status: String(data[i][4] || "فاضي") });
+    }
+  }
+  parts.sort(function (a, b) { return a.part - b.part; });
+  return parts;
+}
+
+function getParts(khatmaId) {
+  return getPartsFrom(khatmaSheet("الأجزاء", PART_HEADERS), khatmaId);
+}
+
+function khatmaStatusObj(k, tok) {
+  var parts = getParts(k.id);
+  var cu = tok ? findUserByToken(tok) : null;
+  var cph = cu ? normPhone(cu.phone) : "";
+  var done = 0;
+  var outParts = [];
+  for (var i = 0; i < parts.length; i++) {
+    var st = parts[i].status;
+    var pub = "free";
+    if (st === "محجوز") pub = "reserved";
+    else if (st === "تم") { pub = "done"; done++; }
+    outParts.push({ part: parts[i].part, status: pub, name: parts[i].name || undefined, mine: cu ? (pub !== "free" && cph !== "" && normPhone(parts[i].phone) === cph) : undefined });
+  }
+  var completed = parts.length === 30 && done === 30;
+  var obj = {
+    ok: true,
+    khatma: { id: k.id, code: k.code, name: k.name, status: k.status === "مغلقة" ? "closed" : "open", owner: cu ? (cu.token === k.ownerToken) : undefined },
+    parts: outParts,
+    done: done,
+    total: 30,
+    completed: completed
+  };
+  if (completed) { obj.message = "ختمة مباركة"; }
+  return obj;
+}
+
+function pubCacheBust() {
+  try { CacheService.getScriptCache().remove("PUBK"); } catch (e) {}
+}
+
+function handle(p) {
+  initAll_();
+  var type = String(p.type || "").toLowerCase();
+  if (type === "version") return { ok: true, version: SCRIPT_VERSION };
+  var name = String(p.name || "").trim();
+  var number = String(p.number || p.phone || "").trim();
+  var rating = String(p.rating || p.stars || "").trim();
+  var token = String(p.token || "").trim();
+  var code = String(p.code || "").trim();
+  var part = Number(p.part || 0);
+
+  if (type === "register") {
+    if (!name) return { ok: false, error: "اكتبي اسمك" };
+    if (name.length > 60) name = name.slice(0, 60);
+    if (!number || !validPhone(number)) return { ok: false, error: "اكتبي رقم هاتف صحيحاً" };
+    var pin = String(p.pin || "").replace(/[\r\n\t]/g, " ").trim().slice(0, 60);
+    var gender = normGender(p.gender);
+    var city = String(p.city || "").trim().slice(0, 40);
+    var locStr = coarseLoc(p.loc);
+    var regSheet = openSheet(SHEET_REGISTER_ID);
+    ensureHeader(regSheet, REGISTER_HEADERS);
+    var existing = findUserByNumber(number);
+    if (existing) {
+      if (existing.pin) {
+        var okPin = (pin === existing.pin) || (existing.pin.length >= 16 && pin && pinHash(pin) === existing.pin);
+        if (!pin || !okPin) return { ok: false, error: "الرقم السري غير صحيح" };
+        if (existing.pin.length >= 16) { regSheet.getRange(existing.row, 5).setValue("'" + pin); }
+      } else {
+        if (existing.name.toLowerCase() !== name.toLowerCase()) {
+          return { ok: false, error: "هذا الرقم مسجّل من قبل — اكتبي نفس الاسم الذي سجّلتِ به أول مرة" };
+        }
+        if (/^[0-9]{4,12}$/.test(pin) || pin.length >= 6) { regSheet.getRange(existing.row, 5).setValue("'" + pin); }
+      }
+      if (!existing.token) {
+        existing.token = newToken();
+        regSheet.getRange(existing.row, 4).setValue(existing.token);
+      }
+      if (gender && !existing.gender) { regSheet.getRange(existing.row, 6).setValue(gender); existing.gender = gender; }
+      if (city) { regSheet.getRange(existing.row, 7).setValue(safeText(city)); }
+      if (locStr) { regSheet.getRange(existing.row, 8).setValue(locStr); }
+      return { ok: true, token: existing.token, user: { id: "u_" + existing.token.slice(0, 8), name: existing.name, phone: existing.phone, gender: existing.gender || undefined } };
+    }
+    /* حساب جديد: كلمة المرور إلزامية (٦ أحرف فأكثر) وتُحفظ نصاً مقروءاً في ورقة التسجيل
+       بطلب مالكة التطبيق لتتمكن من مساعدة المستخدمين على استرجاع حساباتهم.
+       الأرقام السرية القديمة ٤-١٢ رقماً مقبولة كما هي. */
+    if (!(/^[0-9]{4,12}$/.test(pin) || pin.length >= 6)) return { ok: false, error: "اختر كلمة مرور من ٦ أحرف أو أكثر", pin_required: true };
+    var tk = newToken();
+    regSheet.appendRow([safeText(name), phoneText(normPhone(number)), new Date(), tk, "'" + pin, gender, safeText(city), locStr]);
+    notifyNewRegistration_(name, city, regSheet.getLastRow() - 1);
+    return { ok: true, token: tk, user: { id: "u_" + tk.slice(0, 8), name: name, phone: normPhone(number), gender: gender || undefined } };
+  }
+
+  if (type === "update_profile") {
+    var u = findUserByToken(token);
+    if (!u) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var sh = openSheet(SHEET_REGISTER_ID);
+    if (name) {
+      if (name.length > 60) name = name.slice(0, 60);
+      sh.getRange(u.row, 1).setValue(safeText(name));
+    }
+    if (number) {
+      if (!validPhone(number)) return { ok: false, error: "رقم الهاتف غير صحيح" };
+      var other = findUserByNumber(number);
+      if (other && other.token !== u.token) return { ok: false, error: "هذا الرقم مسجّل لحساب آخر" };
+      sh.getRange(u.row, 2).setValue(phoneText(normPhone(number)));
+    }
+    var ng = normGender(p.gender);
+    if (ng) { sh.getRange(u.row, 6).setValue(ng); u.gender = ng; }
+    return { ok: true, user: { id: "u_" + u.token.slice(0, 8), name: name || u.name, phone: number ? normPhone(number) : u.phone, gender: u.gender || undefined } };
+  }
+
+  if (type === "sync_points") {
+    var pu = findUserByToken(token);
+    if (!pu) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var week = String(p.week || "").trim();
+    if (!validWeek(week)) return { ok: false, error: "أسبوع غير صحيح" };
+    var pts = Math.floor(Number(p.points) || 0);
+    if (pts < 0) pts = 0;
+    if (pts > 200000) pts = 200000;
+    var psheet = pointsSheet();
+    var pdata = psheet.getDataRange().getValues();
+    var prow = -1, prev = 0;
+    for (var pi = 1; pi < pdata.length; pi++) {
+      if (String(pdata[pi][0]) === pu.token && String(pdata[pi][3]) === week) { prow = pi + 1; prev = Number(pdata[pi][4]) || 0; break; }
+    }
+    var final = Math.max(prev, pts);
+    if (prow > 0) {
+      psheet.getRange(prow, 1, 1, 6).setValues([[pu.token, safeText(pu.name), pu.gender || "", week, final, new Date()]]);
+    } else {
+      psheet.appendRow([pu.token, safeText(pu.name), pu.gender || "", week, final, new Date()]);
+    }
+    return { ok: true, week: week, points: final };
+  }
+
+  if (type === "weekly_points") {
+    var wq = String(p.week || "").trim();
+    if (!validWeek(wq)) wq = currentWeek();
+    var qsheet = pointsSheet();
+    var qdata = qsheet.getDataRange().getValues();
+    var best = {};
+    for (var qi = 1; qi < qdata.length; qi++) {
+      if (String(qdata[qi][3]) !== wq) continue;
+      var qt = String(qdata[qi][0]);
+      var qp = Number(qdata[qi][4]) || 0;
+      if (!best[qt] || qp > best[qt].points) {
+        best[qt] = { name: String(qdata[qi][1] || ""), gender: String(qdata[qi][2] || ""), points: qp };
+      }
+    }
+    var list = [];
+    for (var qk in best) { if (best[qk].name) list.push(best[qk]); }
+    list.sort(function (a, b) { return b.points - a.points; });
+    for (var hi = 0; hi < list.length; hi++) { list[hi].name = lbMask_(list[hi].name); }
+    list = list.slice(0, 10);
+    return { ok: true, week: wq, list: list };
+  }
+
+  if (type === "whoami") {
+    var w = findUserByToken(token);
+    if (!w) return { ok: false, error: "رمز غير صحيح" };
+    return { ok: true, user: { id: "u_" + w.token.slice(0, 8), name: w.name, phone: w.phone } };
+  }
+
+  if (type === "rating") {
+    var ru = null;
+    if (token) ru = findUserByToken(token);
+    if (!ru && number) ru = findUserByNumber(number);
+    if (ru) { name = ru.name; number = ru.phone; }
+    if (!name || !number) return { ok: false, error: "name and number are required" };
+    var rnum = Number(rating);
+    if (!rnum || rnum < 1 || rnum > 5 || Math.floor(rnum) !== rnum) return { ok: false, error: "التقييم من ١ إلى ٥" };
+    var rSheet = openSheet(SHEET_RATINGS_ID);
+    ensureHeader(rSheet, ["الاسم", "الرقم", "التقييم", "التاريخ", "تعليق"]);
+    var comment = String(p.comment || "").trim().slice(0, 500);
+    rSheet.appendRow([safeText(name), phoneText(number), rnum, new Date(), safeText(comment)]);
+    return { ok: true };
+  }
+
+  if (type === "create_khatma") {
+    var owner = findUserByToken(token);
+    if (!owner) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    if (!name) return { ok: false, error: "اسم الختمة مطلوب" };
+    if (name.length > 60) name = name.slice(0, 60);
+    var ks = khatmaSheet("الختمات", KHATMA_HEADERS);
+    var ps = khatmaSheet("الأجزاء", PART_HEADERS);
+    var existingCodes = {};
+    var kdata = ks.getDataRange().getValues();
+    for (var i = 1; i < kdata.length; i++) { existingCodes[String(kdata[i][1])] = 1; }
+    var kcode = newCode();
+    var guard = 0;
+    while (existingCodes[kcode] && guard++ < 20) { kcode = newCode(); }
+    if (existingCodes[kcode]) return { ok: false, error: "تعذّر توليد كود — يُرجى إعادة المحاولة" };
+    var kid = newId("k");
+    ks.appendRow([kid, kcode, safeText(name), owner.token, "مفتوحة", new Date()]);
+    var rows = [];
+    var now = new Date();
+    for (var pn = 1; pn <= 30; pn++) { rows.push([kid, pn, "", "", "فاضي", now]); }
+    ps.getRange(ps.getLastRow() + 1, 1, 30, 6).setValues(rows);
+    pubCacheBust();
+    return { ok: true, khatma: { id: kid, code: kcode, name: name, status: "open", total: 30 } };
+  }
+
+  if (type === "khatma_status" || type === "join_khatma") {
+    var k = getKhatmaByCode(code);
+    if (!k) return { ok: false, error: "كود الختمة غير صحيح" };
+    return khatmaStatusObj(k, token);
+  }
+
+  if (type === "reserve_part") {
+    var ruser = findUserByToken(token);
+    if (!ruser) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var rk = getKhatmaByCode(code);
+    if (!rk) return { ok: false, error: "كود الختمة غير صحيح" };
+    if (rk.status === "مغلقة") return { ok: false, error: "الختمة مقفولة" };
+    if (!part || part < 1 || part > 30 || Math.floor(part) !== part) return { ok: false, error: "اختيار جزء من 1 إلى 30 مطلوب" };
+    var rps = khatmaSheet("الأجزاء", PART_HEADERS);
+    var rparts = getPartsFrom(rps, rk.id);
+    var target = null;
+    for (var j = 0; j < rparts.length; j++) { if (rparts[j].part === part) target = rparts[j]; }
+    if (!target) return { ok: false, error: "الجزء غير موجود" };
+    if (target.status !== "فاضي") return { ok: false, error: "الجزء محجوز" };
+    rps.getRange(target.row, 3, 1, 4).setValues([[ruser.name, phoneText(ruser.phone), "محجوز", new Date()]]);
+    pubCacheBust();
+    return { ok: true, part: { part: part, status: "reserved", name: ruser.name } };
+  }
+
+  if (type === "cancel_reservation") {
+    var cuser = findUserByToken(token);
+    if (!cuser) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var ck = getKhatmaByCode(code);
+    if (!ck) return { ok: false, error: "كود الختمة غير صحيح" };
+    if (ck.status === "مغلقة") return { ok: false, error: "الختمة مقفولة" };
+    if (!part || part < 1 || part > 30 || Math.floor(part) !== part) return { ok: false, error: "اختيار جزء من 1 إلى 30 مطلوب" };
+    var cps = khatmaSheet("الأجزاء", PART_HEADERS);
+    var cparts = getPartsFrom(cps, ck.id);
+    var ctarget = null;
+    for (var m = 0; m < cparts.length; m++) { if (cparts[m].part === part) ctarget = cparts[m]; }
+    if (!ctarget) return { ok: false, error: "الجزء غير موجود" };
+    if (ctarget.status === "فاضي") return { ok: false, error: "الجزء فاضي أصلاً" };
+    if (ctarget.status !== "محجوز") return { ok: false, error: "الجزء مكتمل — لا يمكن إلغاؤه" };
+    var isOwner = cuser.token === ck.ownerToken;
+    var isReserver = normPhone(ctarget.phone) === normPhone(cuser.phone) && normPhone(cuser.phone) !== "";
+    if (!isOwner && !isReserver) return { ok: false, error: "إلغاء حجز شخص آخر غير مسموح" };
+    cps.getRange(ctarget.row, 3, 1, 4).setValues([["", "", "فاضي", new Date()]]);
+    pubCacheBust();
+    return { ok: true, part: { part: part, status: "free" } };
+  }
+
+  if (type === "leave_khatma") {
+    var luser = findUserByToken(token);
+    if (!luser) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var lk = getKhatmaByCode(code);
+    if (!lk) return { ok: false, error: "كود الختمة غير صحيح" };
+    var lps = khatmaSheet("الأجزاء", PART_HEADERS);
+    var lparts = getPartsFrom(lps, lk.id);
+    var lphone = normPhone(luser.phone);
+    var freed = 0;
+    for (var q = 0; q < lparts.length; q++) {
+      if (lparts[q].status === "محجوز" && lphone !== "" && normPhone(lparts[q].phone) === lphone) {
+        lps.getRange(lparts[q].row, 3, 1, 4).setValues([["", "", "فاضي", new Date()]]);
+        freed++;
+      }
+    }
+    if (freed > 0) pubCacheBust();
+    return { ok: true, message: "تم الخروج من الختمة" + (freed ? " وتُحرّر " + freed + " من الأجزاء المحجوزة" : ""), freed: freed };
+  }
+
+  if (type === "complete_part") {
+    var duser = findUserByToken(token);
+    if (!duser) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var dk = getKhatmaByCode(code);
+    if (!dk) return { ok: false, error: "كود الختمة غير صحيح" };
+    if (dk.status === "مغلقة") return { ok: false, error: "الختمة مقفولة" };
+    if (!part || part < 1 || part > 30 || Math.floor(part) !== part) return { ok: false, error: "اختيار جزء من 1 إلى 30 مطلوب" };
+    var dps = khatmaSheet("الأجزاء", PART_HEADERS);
+    var dparts = getPartsFrom(dps, dk.id);
+    var dtarget = null;
+    for (var n = 0; n < dparts.length; n++) { if (dparts[n].part === part) dtarget = dparts[n]; }
+    if (!dtarget) return { ok: false, error: "الجزء غير موجود" };
+    if (dtarget.status === "فاضي") return { ok: false, error: "الجزء غير محجوز" };
+    var isDReserver = normPhone(dtarget.phone) === normPhone(duser.phone) && normPhone(duser.phone) !== "";
+    if (!isDReserver) return { ok: false, error: "تعليم الجزء كمقروء متاح لصاحب الحجز فقط" };
+    if (dtarget.status !== "تم") {
+      dps.getRange(dtarget.row, 3, 1, 4).setValues([[dtarget.name, dtarget.phone, "تم", new Date()]]);
+    }
+    var st = khatmaStatusObj(dk);
+    if (st.completed) {
+      khatmaSheet("الختمات", KHATMA_HEADERS).getRange(dk.row, 5).setValue("مغلقة");
+      st.khatma.status = "closed";
+    }
+    pubCacheBust();
+    return { ok: true, part: { part: part, status: "done" }, done: st.done, total: 30, completed: st.completed, message: st.message || undefined };
+  }
+
+  if (type === "close_khatma") {
+    var ouser = findUserByToken(token);
+    if (!ouser) return { ok: false, error: "التسجيل مطلوب أولاً" };
+    var ok2 = getKhatmaByCode(code);
+    if (!ok2) return { ok: false, error: "كود الختمة غير صحيح" };
+    if (ouser.token !== ok2.ownerToken) return { ok: false, error: "قفل الختمة متاح لصاحبها فقط" };
+    khatmaSheet("الختمات", KHATMA_HEADERS).getRange(ok2.row, 5).setValue("مغلقة");
+    pubCacheBust();
+    return { ok: true, khatma: { id: ok2.id, code: ok2.code, name: ok2.name, status: "closed" } };
+  }
+
+  if (type === "public_khatma") {
+    var cached = null;
+    try { cached = CacheService.getScriptCache().get("PUBK"); } catch (e) {}
+    if (cached) { try { return JSON.parse(cached); } catch (e2) {} }
+    var pub0 = getPublicKhatma();
+    var pubOut;
+    if (!pub0) pubOut = { ok: true, khatma: {}, done: 0, total: 30 };
+    else pubOut = khatmaStatusObj(pub0);
+    try { CacheService.getScriptCache().put("PUBK", JSON.stringify(pubOut), 45); } catch (e3) {}
+    return pubOut;
+  }
+
+  if (type === "admin_khatma_status") {
+    var keyErr = adminKeyError(p);
+    if (keyErr) return keyErr;
+    var pub1 = getPublicKhatma();
+    if (!pub1) return { ok: true, message: "لا توجد ختمة عامة مفتوحة حالياً" };
+    var st1 = khatmaStatusObj(pub1);
+    var res1 = 0;
+    for (var ri = 0; ri < st1.parts.length; ri++) { if (st1.parts[ri].status === "reserved") res1++; }
+    return { ok: true, message: "ختمة «" + pub1.name + "» مفتوحة — اكتمل " + arNum(st1.done) + " من ٣٠ جزءاً ومحجوز " + arNum(res1) + " — الكود: " + pub1.code };
+  }
+
+  if (type === "admin_khatma_create") {
+    var keyErr2 = adminKeyError(p);
+    if (keyErr2) return keyErr2;
+    var old = getPublicKhatma();
+    var ks2 = khatmaSheet("الختمات", KHATMA_HEADERS);
+    if (old) { ks2.getRange(old.row, 5).setValue("مغلقة"); }
+    var kname = String(p.khatma_name || "").trim().slice(0, 60) || "ختمة أنيس العامة";
+    var existing2 = {};
+    var kd2 = ks2.getDataRange().getValues();
+    for (var k2 = 1; k2 < kd2.length; k2++) { existing2[String(kd2[k2][1])] = 1; }
+    var ncode = newCode();
+    var guard2 = 0;
+    while (existing2[ncode] && guard2++ < 20) { ncode = newCode(); }
+    if (existing2[ncode]) return { ok: false, error: "تعذّر توليد كود — يُرجى إعادة المحاولة" };
+    var nid = newId("k");
+    ks2.appendRow([nid, ncode, safeText(kname), "ADMIN", "مفتوحة", new Date()]);
+    var ps2 = khatmaSheet("الأجزاء", PART_HEADERS);
+    var rows2 = [];
+    var now2 = new Date();
+    for (var pn2 = 1; pn2 <= 30; pn2++) { rows2.push([nid, pn2, "", "", "فاضي", now2]); }
+    ps2.getRange(ps2.getLastRow() + 1, 1, 30, 6).setValues(rows2);
+    PropertiesService.getScriptProperties().setProperty("PUBLIC_KHATMA_CODE", ncode);
+    pubCacheBust();
+    return { ok: true, message: "أُنشئت الختمة العامة ✓ الكود: " + ncode, khatma: { id: nid, code: ncode, name: kname, status: "open", total: 30 } };
+  }
+
+  if (type === "admin_khatma_close") {
+    var keyErr3 = adminKeyError(p);
+    if (keyErr3) return keyErr3;
+    var pub3 = getPublicKhatma();
+    if (!pub3) return { ok: false, error: "لا توجد ختمة عامة مفتوحة حالياً" };
+    khatmaSheet("الختمات", KHATMA_HEADERS).getRange(pub3.row, 5).setValue("مغلقة");
+    pubCacheBust();
+    return { ok: true, message: "أُغلقت الختمة العامة «" + pub3.name + "» — يمكنك إنشاء واحدة جديدة في أي وقت" };
+  }
+
+  if (type === "admin_users") {
+    var keyErrU = adminKeyError(p);
+    if (keyErrU) return keyErrU;
+    var ush = openSheet(SHEET_REGISTER_ID);
+    var udata = ush.getDataRange().getValues();
+    var users = [];
+    for (var ui = 1; ui < udata.length && users.length < 200; ui++) {
+      var un = String(udata[ui][0] || "").trim();
+      if (!un) continue;
+      users.push({ name: un, phone: String(udata[ui][1] || "").trim(), gender: String(udata[ui][5] || "").trim(), since: udata[ui][2] ? Utilities.formatDate(new Date(udata[ui][2]), "Africa/Cairo", "yyyy-MM-dd") : "" });
+    }
+    return { ok: true, count: users.length, users: users };
+  }
+
+  if (type === "admin_reset_pin") {
+    var keyErrP = adminKeyError(p);
+    if (keyErrP) return keyErrP;
+    var rpin = String(p.pin || "").trim();
+    if (!/^[0-9]{4,12}$/.test(rpin)) return { ok: false, error: "الرقم السري: ٤ أرقام أو أكثر" };
+    var ruser = findUserByNumber(number);
+    if (!ruser) return { ok: false, error: "لا يوجد حساب بهذا الرقم" };
+    openSheet(SHEET_REGISTER_ID).getRange(ruser.row, 5).setValue("'" + rpin);
+    return { ok: true, message: "تم تعيين رقم سري جديد لـ«" + ruser.name + "» ✓" };
+  }
+
+  if (type === "app_config") {
+    var csp = PropertiesService.getScriptProperties();
+    return { ok: true, on: csp.getProperty("APPCFG_ON") === "1",
+             latest: csp.getProperty("APPCFG_LATEST") || "",
+             message: csp.getProperty("APPCFG_MSG") || "",
+             link: csp.getProperty("APPCFG_LINK") || "",
+             force: csp.getProperty("APPCFG_FORCE") === "1" };
+  }
+
+  if (type === "admin_set_config") {
+    var keyErrC = adminKeyError(p);
+    if (keyErrC) return keyErrC;
+    PropertiesService.getScriptProperties().setProperties({
+      APPCFG_ON: p.on ? "1" : "0",
+      APPCFG_LATEST: String(p.latest || "").slice(0, 20),
+      APPCFG_MSG: String(p.message || "").slice(0, 200),
+      APPCFG_LINK: String(p.link || "").slice(0, 200)
+    }, false);
+    if (p.force !== undefined) {
+      PropertiesService.getScriptProperties().setProperty("APPCFG_FORCE", p.force ? "1" : "0");
+    }
+    return { ok: true, message: "تم حفظ تنبيه التحديث ✓" };
+  }
+
+  return { ok: false, error: "unknown type" };
+}
+
+function withLock(fn) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+function jsonOut(out) {
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e) {
+  var p = e.parameter || {};
+  var type = String(p.type || "").toLowerCase();
+  if (!GET_TYPES[type]) {
+    return jsonOut({ ok: false, error: "هذا الطلب يتطلب POST" });
+  }
+  return jsonOut(withLock(function () { return handle(p); }));
+}
+
+function doPost(e) {
+  var p = {};
+  try {
+    var parsed = JSON.parse((e.postData && e.postData.contents) || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) p = parsed;
+  } catch (err) {}
+  var q = e.parameter || {};
+  for (var k in q) { if (!(k in p)) p[k] = q[k]; }
+  return jsonOut(withLock(function () { return handle(p); }));
+}
+
+function arNum(n) {
+  var d = "٠١٢٣٤٥٦٧٨٩";
+  return String(n).replace(/[0-9]/g, function (c) { return d.charAt(Number(c)); });
+}
+
+function adminKeyError(p) {
+  var expected = PropertiesService.getScriptProperties().getProperty("ADMIN_KEY");
+  if (!expected) return { ok: false, error: "مفتاح الإدارة غير مضبوط بعد — أضيفي ADMIN_KEY في Script Properties أولاً" };
+  if (String(p.key || "") !== expected) return { ok: false, error: "مفتاح الإدارة غير صحيح" };
+  return null;
+}
+
+function getPublicKhatma() {
+  var code = PropertiesService.getScriptProperties().getProperty("PUBLIC_KHATMA_CODE");
+  if (!code) return null;
+  var k = getKhatmaByCode(code);
+  if (!k || k.status === "مغلقة") return null;
+  return k;
+}
