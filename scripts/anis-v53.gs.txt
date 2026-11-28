@@ -288,8 +288,7 @@ function handle(p) {
     /* حساب جديد: كلمة المرور إلزامية (٦ أحرف فأكثر) وتُحفظ نصاً مقروءاً في ورقة التسجيل
        بطلب مالكة التطبيق لتتمكن من مساعدة المستخدمين على استرجاع حساباتهم.
        الأرقام السرية القديمة ٤-١٢ رقماً مقبولة كما هي. */
-    var pinOk = /^[0-9]{4,12}$/.test(pin) || pin.length >= 6;
-    if (!pinOk) return { ok: false, error: "اختر كلمة مرور من ٦ أحرف أو أكثر", pin_required: true };
+    if (!(/^[0-9]{4,12}$/.test(pin) || pin.length >= 6)) return { ok: false, error: "اختر كلمة مرور من ٦ أحرف أو أكثر", pin_required: true };
     var tk = newToken();
     regSheet.appendRow([safeText(name), phoneText(normPhone(number)), new Date(), tk, "'" + pin, gender, safeText(city), locStr]);
     notifyNewRegistration_(name, city, regSheet.getLastRow() - 1);
